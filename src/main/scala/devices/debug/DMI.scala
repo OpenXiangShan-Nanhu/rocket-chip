@@ -109,18 +109,44 @@ class DMIToTL(implicit p: Parameters) extends LazyModule {
 
     val (_, nbits)  = edge.Put(src, toAddress = (DMI_RegAddrs.DMI_HARTINFO << 2).U, size, data=0.U)
 
-    when (io.dmi.req.bits.op === DMIConsts.dmi_OP_WRITE)       { tl.a.bits := pfbits
-    }.elsewhen  (io.dmi.req.bits.op === DMIConsts.dmi_OP_READ) { tl.a.bits := gbits
-    }.otherwise {                                                tl.a.bits := nbits
+    val op = io.dmi.req.bits.op
+    val isWrite = op === DMIConsts.dmi_OP_WRITE
+    val isRead = op === DMIConsts.dmi_OP_READ
+    val isNop = op === DMIConsts.dmi_OP_NONE
+    val sendToTl = isWrite || isRead || isNop
+
+    tl.a.bits := DontCare
+    when (isWrite) {
+      tl.a.bits := pfbits
+    }.elsewhen (isRead) {
+      tl.a.bits := gbits
+    }.elsewhen (isNop) {
+      tl.a.bits := nbits
     }
 
-    tl.a.valid       := io.dmi.req.valid
-    io.dmi.req.ready := tl.a.ready
+    // The TL client uses a single source ID. Retire each response before
+    // taking another request so a local failure follows any in-flight TL access.
+    val tlPending = RegInit(false.B)
+    val localFailurePending = RegInit(false.B)
+    val requestIdle = !tlPending && !localFailurePending
+    when (tl.a.fire =/= tl.d.fire) {
+      tlPending := tl.a.fire
+    }
 
-    io.dmi.resp.valid      := tl.d.valid
-    tl.d.ready             := io.dmi.resp.ready
-    io.dmi.resp.bits.resp  := Mux(tl.d.bits.corrupt || tl.d.bits.denied, DMIConsts.dmi_RESP_FAILURE, DMIConsts.dmi_RESP_SUCCESS)
-    io.dmi.resp.bits.data  := tl.d.bits.data
+    tl.a.valid := io.dmi.req.valid && sendToTl && requestIdle
+    io.dmi.req.ready := requestIdle && (!sendToTl || tl.a.ready)
+    when (io.dmi.req.fire && !sendToTl) {
+      localFailurePending := true.B
+    }.elsewhen (io.dmi.resp.fire) {
+      localFailurePending := false.B
+    }
+
+    val tlResponse = Mux(tl.d.bits.corrupt || tl.d.bits.denied,
+      DMIConsts.dmi_RESP_FAILURE, DMIConsts.dmi_RESP_SUCCESS)
+    io.dmi.resp.valid := localFailurePending || tl.d.valid
+    tl.d.ready := io.dmi.resp.ready && !localFailurePending
+    io.dmi.resp.bits.resp := Mux(localFailurePending, DMIConsts.dmi_RESP_HW_FAILURE, tlResponse)
+    io.dmi.resp.bits.data := Mux(localFailurePending, 0.U, tl.d.bits.data)
 
     // Tie off unused channels
     tl.b.ready := false.B

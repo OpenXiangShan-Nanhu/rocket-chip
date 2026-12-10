@@ -96,6 +96,7 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   val busyReg = RegInit(false.B)
   val stickyBusyReg = RegInit(false.B)
   val stickyNonzeroRespReg = RegInit(false.B)
+  val reservedOpFailureReg = RegInit(false.B)
 
   val downgradeOpReg = RegInit(false.B) // downgrade op because prev. failed.
 
@@ -104,7 +105,7 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
 
   val busyResp    = Wire(new DMIAccessCapture(debugAddrBits))
   val dmiResp     = Wire(new DMIAccessCapture(debugAddrBits))
-  val nopResp     = Wire(new DMIAccessCapture(debugAddrBits))
+  val localResp   = Wire(new DMIAccessCapture(debugAddrBits))
 
 
   val dmiReqReg  = Reg(new DMIReq(debugAddrBits))
@@ -115,7 +116,8 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   //--------------------------------------------------------
   // DTM Info Chain Declaration
 
-  dmiStatus := Cat(stickyNonzeroRespReg, stickyNonzeroRespReg | stickyBusyReg)
+  dmiStatus := Mux(reservedOpFailureReg && !stickyBusyReg, DMIConsts.dmi_RESP_HW_FAILURE,
+    Cat(stickyNonzeroRespReg, stickyNonzeroRespReg | stickyBusyReg))
 
   dtmInfo.debugVersion  := 1.U // This implements version 1 of the spec.
   dtmInfo.debugAddrBits := debugAddrBits.U
@@ -169,13 +171,15 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
     when (dtmInfoChain.io.update.bits.dmireset) {
       stickyNonzeroRespReg := false.B
       stickyBusyReg := false.B
+      reservedOpFailureReg := false.B
     }
   }
 
   // Especially for the first request, we must consider dtmResp.valid,
   // so that we don't consider junk in the FIFO to be an error response.
   // The current specification says that any non-zero response is an error.
-  nonzeroResp := stickyNonzeroRespReg | (io.dmi.resp.valid & (io.dmi.resp.bits.resp =/= 0.U))
+  nonzeroResp := reservedOpFailureReg | stickyNonzeroRespReg |
+    (io.dmi.resp.valid & (io.dmi.resp.bits.resp =/= 0.U))
   property.cover(!nonzeroResp, "Should see a non-zero response (e.g. when accessing most DM registers when dmactive=0)")
   property.cover(!stickyNonzeroRespReg, "Should see a sticky non-zero response (e.g. when accessing most DM registers when dmactive=0)")
 
@@ -187,14 +191,14 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   dmiResp.resp := io.dmi.resp.bits.resp
   dmiResp.data := io.dmi.resp.bits.data
 
-  nopResp.addr := 0.U
-  nopResp.resp := 0.U
-  nopResp.data := 0.U
+  localResp.addr := 0.U
+  localResp.resp := Mux(reservedOpFailureReg, DMIConsts.dmi_RESP_HW_FAILURE, DMIConsts.dmi_RESP_SUCCESS)
+  localResp.data := 0.U
 
   //--------------------------------------------------------
   // Debug Access Chain Implementation
 
-  dmiAccessChain.io.capture.bits := Mux(busy, busyResp, Mux(io.dmi.resp.valid, dmiResp, nopResp))
+  dmiAccessChain.io.capture.bits := Mux(busy, busyResp, Mux(io.dmi.resp.valid, dmiResp, localResp))
 
   //--------------------------------------------------------
   // Drive Ready Valid Interface
@@ -202,18 +206,22 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   val dmiReqValidCheck = WireInit(false.B)
   assert(!(dmiReqValidCheck && io.dmi.req.fire), "Conflicting updates for dmiReqValidReg, should not happen.");
 
+  val requestOp = dmiAccessChain.io.update.bits.op
   when (dmiAccessChain.io.update.valid) {
     when (stickyBusyReg) {
       // Do Nothing
-    }.elsewhen (downgradeOpReg || (dmiAccessChain.io.update.bits.op === DMIConsts.dmi_OP_NONE)) {
+    }.elsewhen (downgradeOpReg || (requestOp === DMIConsts.dmi_OP_NONE)) {
       //Do Nothing
       dmiReqReg.addr := 0.U
       dmiReqReg.data := 0.U
       dmiReqReg.op   := 0.U
-    }.otherwise {
+    }.elsewhen (requestOp === DMIConsts.dmi_OP_READ || requestOp === DMIConsts.dmi_OP_WRITE) {
       dmiReqReg := dmiAccessChain.io.update.bits
       dmiReqValidReg := true.B
       dmiReqValidCheck := true.B
+    }.otherwise {
+      // Report the reserved operation through JTAG without sending a DMI request.
+      reservedOpFailureReg := true.B
     }
   }
 
@@ -270,6 +278,7 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
     busyReg := false.B
     stickyBusyReg := false.B
     stickyNonzeroRespReg := false.B
+    reservedOpFailureReg := false.B
     downgradeOpReg := false.B
     dmiReqValidReg := false.B
   }
