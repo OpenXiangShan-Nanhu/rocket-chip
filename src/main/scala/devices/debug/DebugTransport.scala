@@ -93,35 +93,26 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
 
   val dtmInfo = Wire(new DTMInfo)
 
-  val busyReg = RegInit(false.B)
+  val requestInFlight = RegInit(false.B)
+  val discardResponse = RegInit(false.B)
+  val responsePending = RegInit(false.B)
+  val responseReg = Reg(new DMIResp)
   val stickyBusyReg = RegInit(false.B)
   val stickyNonzeroRespReg = RegInit(false.B)
-  val reservedOpFailureReg = RegInit(false.B)
-
-  val downgradeOpReg = RegInit(false.B) // downgrade op because prev. failed.
-
-  val busy = Wire(Bool())
-  val nonzeroResp = Wire(Bool())
-
-  val busyResp    = Wire(new DMIAccessCapture(debugAddrBits))
-  val dmiResp     = Wire(new DMIAccessCapture(debugAddrBits))
-  val localResp   = Wire(new DMIAccessCapture(debugAddrBits))
-
+  val tapReset = Wire(Bool())
 
   val dmiReqReg  = Reg(new DMIReq(debugAddrBits))
   val dmiReqValidReg = RegInit(false.B)
 
-  val dmiStatus = Wire(UInt(2.W))
+  val jtagFailed = 2.U(2.W)
+  val jtagBusy = 3.U(2.W)
 
   //--------------------------------------------------------
   // DTM Info Chain Declaration
 
-  dmiStatus := Mux(reservedOpFailureReg && !stickyBusyReg, DMIConsts.dmi_RESP_HW_FAILURE,
-    Cat(stickyNonzeroRespReg, stickyNonzeroRespReg | stickyBusyReg))
-
   dtmInfo.debugVersion  := 1.U // This implements version 1 of the spec.
   dtmInfo.debugAddrBits := debugAddrBits.U
-  dtmInfo.dmiStatus     := dmiStatus
+  dtmInfo.dmiStatus     := Mux(stickyBusyReg, jtagBusy, Mux(stickyNonzeroRespReg, jtagFailed, 0.U))
   dtmInfo.dmiIdleCycles := c.debugIdleCycles.U
   dtmInfo.reserved0     := 0.U
   dtmInfo.dmireset      := false.B // This is write-only
@@ -139,66 +130,47 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   //--------------------------------------------------------
   // Debug Access Support
 
-  // Busy Register. We become busy when we first try to send a request.
-  // We stop being busy when we accept a response.
+  val liveResponse = io.dmi.resp.valid && !discardResponse && !tapReset
+  val responseAvailable = responsePending || liveResponse
+  val response = Mux(responsePending, responseReg, io.dmi.resp.bits)
+  val busy = stickyBusyReg || discardResponse || ((dmiReqValidReg || requestInFlight) && !responseAvailable)
+  val failed = stickyNonzeroRespReg || (responseAvailable && response.resp =/= DMIConsts.dmi_RESP_SUCCESS)
+  val captureResponse = dmiAccessChain.io.capture.capture && !busy && responseAvailable
 
-  when (io.dmi.req.valid) {
-    busyReg := true.B
-  }
+  // Accept both read and write responses as soon as there is room. A response
+  // arriving on Capture-DR can bypass the buffer, including a zero-latency reply.
+  io.dmi.resp.ready := !responsePending
   when (io.dmi.resp.fire) {
-    busyReg := false.B
+    requestInFlight := false.B
+    discardResponse := false.B
+    when (liveResponse && !captureResponse) {
+      responseReg := io.dmi.resp.bits
+      responsePending := true.B
+    }
+  }.elsewhen (io.dmi.req.fire) {
+    requestInFlight := true.B
+  }
+  when (captureResponse) {
+    responsePending := false.B
   }
 
-  // We are busy during a given CAPTURE
-  // if we haven't received a valid response yet or if we
-  // were busy last time without a reset.
-  // busyReg will still be set when we check it,
-  // so the logic for checking busy looks ahead.
-  busy := (busyReg & !io.dmi.resp.valid) | stickyBusyReg;
-
-  // Downgrade/Skip. We make the decision to downgrade or skip
-  // during every CAPTURE_DR, and use the result in UPDATE_DR.
-  // The sticky versions are reset by write to dmiReset in DTM_INFO.
-  when (dmiAccessChain.io.update.valid) {
-    downgradeOpReg := false.B
-  }
   when (dmiAccessChain.io.capture.capture) {
-    downgradeOpReg := (!busy & nonzeroResp)
     stickyBusyReg := busy
-    stickyNonzeroRespReg := nonzeroResp
-  }
-  when (dtmInfoChain.io.update.valid) {
-    when (dtmInfoChain.io.update.bits.dmireset) {
-      stickyNonzeroRespReg := false.B
-      stickyBusyReg := false.B
-      reservedOpFailureReg := false.B
+    when (!busy && failed) {
+      stickyNonzeroRespReg := true.B
     }
   }
+  when (dtmInfoChain.io.update.valid && dtmInfoChain.io.update.bits.dmireset) {
+    stickyNonzeroRespReg := false.B
+    stickyBusyReg := false.B
+  }
 
-  // Especially for the first request, we must consider dtmResp.valid,
-  // so that we don't consider junk in the FIFO to be an error response.
-  // The current specification says that any non-zero response is an error.
-  nonzeroResp := reservedOpFailureReg | stickyNonzeroRespReg |
-    (io.dmi.resp.valid & (io.dmi.resp.bits.resp =/= 0.U))
-  property.cover(!nonzeroResp, "Should see a non-zero response (e.g. when accessing most DM registers when dmactive=0)")
-  property.cover(!stickyNonzeroRespReg, "Should see a sticky non-zero response (e.g. when accessing most DM registers when dmactive=0)")
+  property.cover(failed, "Should see a non-zero response (e.g. when accessing most DM registers when dmactive=0)")
+  property.cover(stickyNonzeroRespReg, "Should see a sticky non-zero response (e.g. when accessing most DM registers when dmactive=0)")
 
-  busyResp.addr  := 0.U
-  busyResp.resp  := ~(0.U(DMIConsts.dmiRespSize.W)) // Generalizing busy to 'all-F'
-  busyResp.data  := 0.U
-
-  dmiResp.addr := dmiReqReg.addr
-  dmiResp.resp := io.dmi.resp.bits.resp
-  dmiResp.data := io.dmi.resp.bits.data
-
-  localResp.addr := 0.U
-  localResp.resp := Mux(reservedOpFailureReg, DMIConsts.dmi_RESP_HW_FAILURE, DMIConsts.dmi_RESP_SUCCESS)
-  localResp.data := 0.U
-
-  //--------------------------------------------------------
-  // Debug Access Chain Implementation
-
-  dmiAccessChain.io.capture.bits := Mux(busy, busyResp, Mux(io.dmi.resp.valid, dmiResp, localResp))
+  dmiAccessChain.io.capture.bits.addr := Mux(!busy && responseAvailable, dmiReqReg.addr, 0.U)
+  dmiAccessChain.io.capture.bits.data := Mux(!busy && responseAvailable, response.data, 0.U)
+  dmiAccessChain.io.capture.bits.resp := Mux(busy, jtagBusy, Mux(failed, jtagFailed, 0.U))
 
   //--------------------------------------------------------
   // Drive Ready Valid Interface
@@ -207,34 +179,20 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   assert(!(dmiReqValidCheck && io.dmi.req.fire), "Conflicting updates for dmiReqValidReg, should not happen.");
 
   val requestOp = dmiAccessChain.io.update.bits.op
-  when (dmiAccessChain.io.update.valid) {
-    when (stickyBusyReg) {
-      // Do Nothing
-    }.elsewhen (downgradeOpReg || (requestOp === DMIConsts.dmi_OP_NONE)) {
-      //Do Nothing
-      dmiReqReg.addr := 0.U
-      dmiReqReg.data := 0.U
-      dmiReqReg.op   := 0.U
-    }.elsewhen (requestOp === DMIConsts.dmi_OP_READ || requestOp === DMIConsts.dmi_OP_WRITE) {
+  when (dmiAccessChain.io.update.valid && !stickyBusyReg && !stickyNonzeroRespReg) {
+    when (requestOp === DMIConsts.dmi_OP_READ || requestOp === DMIConsts.dmi_OP_WRITE) {
       dmiReqReg := dmiAccessChain.io.update.bits
       dmiReqValidReg := true.B
       dmiReqValidCheck := true.B
-    }.otherwise {
+    }.elsewhen (requestOp =/= DMIConsts.dmi_OP_NONE) {
       // Report the reserved operation through JTAG without sending a DMI request.
-      reservedOpFailureReg := true.B
+      stickyNonzeroRespReg := true.B
     }
   }
 
   when (io.dmi.req.fire) {
     dmiReqValidReg := false.B
   }
-
-  io.dmi.resp.ready := Mux(
-    dmiReqReg.op === DMIConsts.dmi_OP_WRITE,
-      // for write operations confirm resp immediately because we don't care about data
-      io.dmi.resp.valid,
-      // for read operations confirm resp when we capture the data
-      dmiAccessChain.io.capture.capture & !busy)
 
   // incorrect operation - not enough time was spent in JTAG Idle state after DMI Write
   property.cover(dmiReqReg.op === DMIConsts.dmi_OP_WRITE & dmiAccessChain.io.capture.capture & busy, "Not enough Idle after DMI Write");
@@ -246,7 +204,7 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   // correct operation - enough time was spent in JTAG Idle state after DMI Read
   property.cover(dmiReqReg.op === DMIConsts.dmi_OP_READ & dmiAccessChain.io.capture.capture & !busy, "Enough Idle after DMI Read");
 
-  io.dmi.req.valid := dmiReqValidReg
+  io.dmi.req.valid := dmiReqValidReg && !tapReset
 
   // This is a name-based, not type-based assignment. Do these still work?
   io.dmi.req.bits := dmiReqReg
@@ -272,14 +230,15 @@ class DebugTransportModuleJTAG(debugAddrBits: Int, c: JtagDTMConfig)
   tapIO.control.jtag_reset := io.jtag_reset.asAsyncReset
 
   //--------------------------------------------------------
-  // TAP Test-Logic-Reset state synchronously resets the debug registers.
+  // TAP reset cancels the scan-side transaction. Keep the downstream request
+  // in flight until its response can be drained and discarded.
 
-  when (tapIO.output.tapIsInTestLogicReset) {
-    busyReg := false.B
+  tapReset := tapIO.output.tapIsInTestLogicReset
+  when (tapReset) {
+    responsePending := false.B
+    discardResponse := requestInFlight && !io.dmi.resp.fire
     stickyBusyReg := false.B
     stickyNonzeroRespReg := false.B
-    reservedOpFailureReg := false.B
-    downgradeOpReg := false.B
     dmiReqValidReg := false.B
   }
 
