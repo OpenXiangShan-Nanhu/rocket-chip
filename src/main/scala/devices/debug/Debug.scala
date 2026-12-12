@@ -1104,7 +1104,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
       // Halt group state machine
       //  IDLE:  Go to FIRED when any hart in this hg writes to HALTED while its HaltedBitRegs=0
       //                     or when any trigin assigned to this hg occurs
-      //  FIRED: Back to IDLE when all harts in this hg have set their haltedBitRegs
+      //  FIRED: Back to IDLE when all available harts in this hg have set their haltedBitRegs
       //                     and all trig out in this hg have been acknowledged
 
       val hgFired          = RegInit (VecInit(Seq.fill(nHaltGroups+1) {false.B} ))
@@ -1129,7 +1129,8 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
 
       for (hg <- 1 to nHaltGroups) {
         hgHartFiring(hg) := hartHaltedWrEn & ~haltedBitRegs(hartSelFuncs.hartIdToHartSel(hartHaltedId)) & (hgParticipateHart(hartSelFuncs.hartIdToHartSel(hartHaltedId)) === hg.U)
-        hgHartsAllHalted(hg) := (haltedBitRegs.asBools | hgParticipateHart.map(_ =/= hg.U)).reduce(_ & _)
+        hgHartsAllHalted(hg) :=
+          (haltedBitRegs.asBools | io.debugUnavail | hgParticipateHart.map(_ =/= hg.U)).reduce(_ & _)
 
         when (~io.dmactive || ~dmAuthenticated) {
           hgFired(hg) := false.B
