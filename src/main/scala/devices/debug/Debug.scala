@@ -1907,6 +1907,7 @@ class TLDebugModuleInnerAsync(device: Device, getNComponents: () => Int, beatByt
       // These are all asynchronous and come from Outer
       /** reset signal for DM */
       val dmactive = Input(Bool())
+      val dmactiveAck = Output(Bool())
       /** conrol signals for Inner
         *
         * generated in Outer
@@ -1952,6 +1953,7 @@ class TLDebugModuleInnerAsync(device: Device, getNComponents: () => Int, beatByt
       io.auth.foreach { x => dmInner.module.io.auth.foreach {y => x <> y}}
       dmactive_synced
     }
+    io.dmactiveAck := dmactive_synced
   }
 }
 
@@ -2050,6 +2052,11 @@ class TLDebugModule(beatBytes: Int)(implicit p: Parameters) extends LazyModule {
     dmOuter.module.io.hgDebugInt   := dmInner.module.io.hgDebugInt
 
     io.ctrl <> dmOuter.module.io.ctrl
+    // Nanhu JTAG loops dmactive back at the wrapper. Without a safe-reset
+    // crossing, keep the DMI bypass until Inner has actually seen activation.
+    if (p(ExportDebug).jtag && !dmInner.cfg.crossingHasSafeReset) {
+      dmOuter.module.io.ctrl.dmactiveAck := dmInner.module.io.dmactiveAck
+    }
     io.extTrigger.foreach { x => dmInner.module.io.extTrigger.foreach {y => x <> y}}
     dmInner.module.io.hartIsInReset := io.hartIsInReset
     io.hartResetReq.foreach { x => dmOuter.module.io.hartResetReq.foreach {y => x := y}}
