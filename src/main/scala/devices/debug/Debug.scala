@@ -392,10 +392,13 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
     val resumereqWrEn       = WireInit(false.B)
     val haltreqWrEn         = WireInit(false.B)
 
-    val dmactive = DMCONTROLReg.dmactive
+    // Only an accepted dmactive write can end the current debug session.
+    // On either transition, update dmactive itself but discard the other fields.
+    val dmactiveDisable = dmactiveWrEn && !DMCONTROLWrData.dmactive
+    val dmactiveEff = DMCONTROLReg.dmactive && !dmactiveDisable
 
     DMCONTROLNxt := DMCONTROLReg
-    when (~dmactive) {
+    when (!dmactiveEff) {
       DMCONTROLNxt := DMCONTROLReset
     } .otherwise {
       when (dmAuthenticated && ndmresetWrEn)  { DMCONTROLNxt.ndmreset     := DMCONTROLWrData.ndmreset }
@@ -405,10 +408,8 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
       when (dmAuthenticated && haltreqWrEn)   { DMCONTROLNxt.haltreq      := DMCONTROLWrData.haltreq }
     }
 
-    // Put this last to override its own effects.
-    when (dmactiveWrEn) {
-      DMCONTROLNxt.dmactive := DMCONTROLWrData.dmactive
-    }
+    // The activation bit is writable even while the rest of the module is in reset.
+    DMCONTROLNxt.dmactive := Mux(dmactiveWrEn, DMCONTROLWrData.dmactive, DMCONTROLReg.dmactive)
 
     //----HARTINFO
     // DATA registers are mapped to memory. The dataaddr field of HARTINFO has only
@@ -454,7 +455,7 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
       val HAWINDOWSELReset = WireInit(0.U.asTypeOf(new HAWINDOWSELFields()))
 
       HAWINDOWSELNxt := HAWINDOWSELReg
-      when (~dmactive || ~dmAuthenticated) {
+      when (!dmactiveEff || !dmAuthenticated) {
         HAWINDOWSELNxt := HAWINDOWSELReset
       } .otherwise {
         when (HAWINDOWSELWrEn) {
@@ -481,7 +482,7 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
         }
 
         HAMASKNxt.maskdata := HAMASKReg.asUInt
-        when (~dmactive || ~dmAuthenticated) {
+        when (!dmactiveEff || !dmAuthenticated) {
           HAMASKNxt := HAMASKRst
         }.otherwise {
           when (HAWINDOWWrEn && (ii.U === HAWINDOWSELReg.hawindowsel)) {
@@ -520,7 +521,7 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
 
     hrmaskNxt := hrmaskReg
     for (component <- 0 until nComponents) {
-      when (~dmactive || ~dmAuthenticated) {
+      when (!dmactiveEff || !dmAuthenticated) {
         hrmaskNxt(component) := false.B
       }.elsewhen (clrresethaltreqWrEn && DMCONTROLWrData.clrresethaltreq && hartSelected(component)) {
         hrmaskNxt(component) := false.B
@@ -607,7 +608,7 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
 
     // sends debug interruption to Core when dmcs.haltreq is set,
     for (component <- 0 until nComponents) {
-      when (~dmactive || ~dmAuthenticated) {
+      when (!dmactiveEff || !dmAuthenticated) {
         debugIntNxt(component) := false.B
       }. otherwise {
         when (haltreqWrEn && ((DMCONTROLWrData.hartsello === component.U)
@@ -638,10 +639,13 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
     innerCtrlResumeReqReg    := io.innerCtrl.bits.resumereq & ~io.innerCtrl.ready    // Hold resumereq until accepted
     innerCtrlAckHaveResetReg := io.innerCtrl.bits.ackhavereset & ~io.innerCtrl.ready // Hold ackhavereset until accepted
 
-    io.innerCtrl.valid             := innerCtrlValid | innerCtrlValidReg
+    // Gate held events too: backpressure must not carry them across sessions.
+    io.innerCtrl.valid             := dmactiveEff && (innerCtrlValid || innerCtrlValidReg)
     io.innerCtrl.bits.hartsel      := Mux(hartselloWrEn, DMCONTROLWrData.hartsello, DMCONTROLReg.hartsello)
-    io.innerCtrl.bits.resumereq    := (resumereqWrEn & DMCONTROLWrData.resumereq & ~DMCONTROLWrData.haltreq) | innerCtrlResumeReqReg
-    io.innerCtrl.bits.ackhavereset := (ackhaveresetWrEn & DMCONTROLWrData.ackhavereset) | innerCtrlAckHaveResetReg
+    io.innerCtrl.bits.resumereq    := dmactiveEff &&
+      ((resumereqWrEn && DMCONTROLWrData.resumereq && !DMCONTROLWrData.haltreq) || innerCtrlResumeReqReg)
+    io.innerCtrl.bits.ackhavereset := dmactiveEff &&
+      ((ackhaveresetWrEn && DMCONTROLWrData.ackhavereset) || innerCtrlAckHaveResetReg)
     io.innerCtrl.bits.hrmask       := hrmask
     if (supportHartArray) {
       io.innerCtrl.bits.hasel      := Mux(haselWrEn, DMCONTROLWrData.hasel, DMCONTROLReg.hasel)
@@ -1908,7 +1912,12 @@ class TLDebugModuleInnerAsync(device: Device, getNComponents: () => Int, beatByt
     override def provideImplicitClockToLazyChildren = true
 
     val dmactive_synced = withClockAndReset(childClock, childReset) {
-      val dmactive_synced = AsyncResetSynchronizerShiftReg(in=io.dmactive, sync=3, name=Some("dmactiveSync"))
+      // Capture deactivation even if debug_clock stops for the entire inactive interval.
+      // Only the capture stage uses dmactive as a reset; Inner sees two synchronized stages.
+      val dmactiveCaptured = withReset((childReset.asBool || !io.dmactive).asAsyncReset) {
+        RegNext(true.B, false.B)
+      }
+      val dmactive_synced = AsyncResetSynchronizerShiftReg(in=dmactiveCaptured, sync=2, name=Some("dmactiveSync"))
       dmInner.module.clock := io.debug_clock
       dmInner.module.reset := io.debug_reset
       dmInner.module.io.tl_clock := io.tl_clock
