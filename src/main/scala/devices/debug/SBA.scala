@@ -56,8 +56,13 @@ object SystemBusAccessModule
     val dataWriteAllowed = canStart
     // busy 中写 SBCS 的行为由规范留给实现；本实现忽略配置及 W1C 写，固定在途操作数。
     val sbcsWriteAllowed = enabled && !sbBusy
-    // done 只表示结束；只有整笔访问成功才允许自动递增，busyerror 不取消老事务。
-    val accessDone = sb2tl.module.io.rdDone || sb2tl.module.io.wrDone
+    // DM 失活或认证撤销后，旧事务仍占用桥直到排空。重新激活不能恢复其写回资格。
+    // 失活当拍由各寄存器的清零分支优先处理，之后保持丢弃直到桥空闲。
+    val discardResponse = RegInit(true.B)
+    discardResponse := sbBusy && (!enabled || discardResponse)
+
+    // 只有当前会话成功完成的访问才允许自动递增，busyerror 不取消老事务。
+    val accessDone = !discardResponse && (sb2tl.module.io.rdDone || sb2tl.module.io.wrDone)
     val accessSucceeded = accessDone && !sb2tl.module.io.respError
     val doAutoIncrement = accessSucceeded && SBCSFieldsReg.sbautoincrement
 
@@ -176,7 +181,7 @@ object SystemBusAccessModule
             d(j) := 0.U(8.W)
           }.otherwise {
             d(j) := Mux(SBDATAWrEn(i) && dataWriteAllowed, SBDATAWrData(i)(8*j+7,8*j),
-                    Mux(sb2tl.module.io.rdLoad(4*i+j), sb2tl.module.io.dataOut, d(j)))
+                    Mux(!discardResponse && sb2tl.module.io.rdLoad(4*i+j), sb2tl.module.io.dataOut, d(j)))
           }
         }
 
@@ -332,25 +337,34 @@ class SBToTL(implicit p: Parameters) extends LazyModule {
     val d = Queue(tl.d, 2) // Add a small buffer since response could arrive on same cycle as request
     d.ready := (sbState === SBReadResponse.id.U) || (sbState === SBWriteResponse.id.U)
 
-    val muxedData = WireInit(0.U(8.W))
     val requestValid = tl.a.valid
     val requestReady = tl.a.ready
     val responseValid = d.valid
     val responseReady = d.ready
 
-    val counter = RegInit(0.U((log2Ceil(cfg.maxSupportedSBAccess/8)+1).W))
-    val vecData   = Wire(Vec(cfg.maxSupportedSBAccess/8, UInt(8.W)))
-    vecData.zipWithIndex.map { case (vd, i) => vd := io.dataIn(8*i+7,8*i) }
-    muxedData := vecData(counter(log2Ceil(vecData.size)-1,0))
+    // 先用含 ADDRESS0 旁路的完整地址检查合法性，不能先截断高位再检查。
+    val sizes = Some(TransferSizes(1, cfg.maxSupportedSBAccess / 8))
+    io.rdLegal := edge.manager.supportsGetSafe(io.addrIn, io.sizeIn, sizes)
+    io.wrLegal := edge.manager.supportsPutFullSafe(io.addrIn, io.sizeIn, sizes)
+    val idle = sbState === Idle.id.U
+    val startRead = idle && io.rdEn && io.rdLegal
+    val startWrite = idle && io.wrEn && io.wrLegal
+    val start = startRead || startWrite
 
-    // Need an additional check to determine if address is safe for Get/Put
-    val rdLegal_addr = edge.manager.supportsGetSafe(io.addrIn, io.sizeIn, Some(TransferSizes(1,cfg.maxSupportedSBAccess/8)))
-    val wrLegal_addr = edge.manager.supportsPutFullSafe(io.addrIn, io.sizeIn, Some(TransferSizes(1,cfg.maxSupportedSBAccess/8)))
-    val (_,  gbits) = edge.Get(0.U, io.addrIn, io.sizeIn)
-    val (_, pfbits) = edge.Put(0.U, io.addrIn, io.sizeIn, muxedData)
+    // 接收时即锁定整笔访问，包括 DATA0 当拍旁路。首拍 A 即使被背压也只看快照。
+    // 状态机保证先接收再使用，快照无需复位，也不能随 DM 失活而清零。
+    val requestAddr = RegEnable(io.addrIn(edge.bundle.addressBits - 1, 0), start)
+    val requestSize = RegEnable(io.sizeIn, start)
+    val requestData = RegEnable(io.dataIn(cfg.maxSupportedSBAccess - 1, 0), startWrite)
+    // 启动时预译码末字节下标，避免在响应写回路径上再做移位和减一。
+    val byteIndexBits = log2Ceil(cfg.maxSupportedSBAccess / 8)
+    val lastByte = RegEnable(((1.U << io.sizeIn) - 1.U)(byteIndexBits - 1, 0), start)
+    val counter = RegInit(0.U((byteIndexBits + 1).W))
+    val vecData = requestData.asTypeOf(Vec(cfg.maxSupportedSBAccess / 8, UInt(8.W)))
+    val muxedData = vecData(counter(byteIndexBits - 1, 0))
 
-    io.rdLegal := rdLegal_addr
-    io.wrLegal := wrLegal_addr
+    val (_,  gbits) = edge.Get(0.U, requestAddr, requestSize)
+    val (_, pfbits) = edge.Put(0.U, requestAddr, requestSize, muxedData)
 
     io.sbStateOut := sbState
     when(sbState === SBReadRequest.id.U) { tl.a.bits :=  gbits  }
@@ -380,7 +394,7 @@ class SBToTL(implicit p: Parameters) extends LazyModule {
 
     val wrTxValid = sbState === SBWriteRequest.id.U && requestValid && requestReady
     val rdTxValid = sbState === SBReadResponse.id.U && responseValid && responseReady
-    val txLast    = counter === ((1.U << io.sizeIn) - 1.U)
+    val txLast    = counter === lastByte
     counter := Mux((wrTxValid || rdTxValid) && txLast, 0.U,
                Mux((wrTxValid || rdTxValid)          , counter+1.U, counter))
 
@@ -389,9 +403,10 @@ class SBToTL(implicit p: Parameters) extends LazyModule {
     }
 
     // --- State Machine to interface with TileLink ---
-    when (sbState === Idle.id.U){
-      sbState := Mux(io.rdEn && io.rdLegal, SBReadRequest.id.U,
-                 Mux(io.wrEn && io.wrLegal, SBWriteRequest.id.U, sbState))
+    when (startRead){
+      sbState := SBReadRequest.id.U
+    }.elsewhen (startWrite){
+      sbState := SBWriteRequest.id.U
     }.elsewhen (sbState === SBReadRequest.id.U){
       sbState := Mux(requestValid && requestReady, SBReadResponse.id.U, sbState) 
     }.elsewhen (sbState === SBWriteRequest.id.U){
