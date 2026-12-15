@@ -2047,7 +2047,13 @@ class TLDebugModule(beatBytes: Int)(implicit p: Parameters) extends LazyModule {
     dmInner.module.io.tl_clock := io.tl_clock
     dmInner.module.io.tl_reset := io.tl_reset
     dmInner.module.io.innerCtrl    <> dmOuter.module.io.innerCtrl
-    dmInner.module.io.dmactive     := dmOuter.module.io.ctrl.dmactive
+    // Hold Inner inactive for three debug clock edges after reset, even if
+    // JTAG reactivates the DM while the debug clock is stopped.
+    val holdInactive = if (p(ExportDebug).jtag && !p(ExportDebug).apb && dmInner.cfg.crossingHasSafeReset) {
+      freechips.rocketchip.util.ResetCatchAndSync(io.debug_clock,
+        io.debug_reset.asBool || io.dmi.get.dmiReset.asBool, 3, "jtagResetHold")
+    } else false.B
+    dmInner.module.io.dmactive     := dmOuter.module.io.ctrl.dmactive && !holdInactive
     dmInner.module.io.debugUnavail := io.ctrl.debugUnavail
     dmOuter.module.io.hgDebugInt   := dmInner.module.io.hgDebugInt
 
