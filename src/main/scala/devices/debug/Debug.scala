@@ -350,6 +350,7 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
       val ctrl = (new DebugCtrlBundle(nComponents))
       /** control signals for Inner, generated in Outer */
       val innerCtrl = new DecoupledIO(new DebugInternalBundle(nComponents))
+      val abstractCommandBusy = Input(Bool())
       /** debug interruption from Inner to Outer
         *
         * contains 2 type of debug interruption causes:
@@ -383,14 +384,26 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
 
     val dmactiveWrEn        = WireInit(false.B)
     val ndmresetWrEn        = WireInit(false.B)
-    val clrresethaltreqWrEn = WireInit(false.B)
-    val setresethaltreqWrEn = WireInit(false.B)
-    val hartselloWrEn       = WireInit(false.B)
-    val haselWrEn           = WireInit(false.B)
-    val ackhaveresetWrEn    = WireInit(false.B)
-    val hartresetWrEn       = WireInit(false.B)
-    val resumereqWrEn       = WireInit(false.B)
-    val haltreqWrEn         = WireInit(false.B)
+    val clrresethaltreqWrEnRaw  = WireInit(false.B)
+    val setresethaltreqWrEnRaw  = WireInit(false.B)
+    val hartselloWrEnRaw        = WireInit(false.B)
+    val haselWrEnRaw            = WireInit(false.B)
+    val ackhaveresetWrEnRaw     = WireInit(false.B)
+    val hartresetWrEnRaw        = WireInit(false.B)
+    val resumereqWrEnRaw        = WireInit(false.B)
+    val haltreqWrEnRaw          = WireInit(false.B)
+
+    // Drop only the per-hart effects of a busy DMCONTROL write that changes hartsel.
+    val rejectHartChange = io.abstractCommandBusy && hartselloWrEnRaw &&
+      (DMCONTROLWrData.hartsello & hartsel_mask) =/= DMCONTROLReg.hartsello
+    val clrresethaltreqWrEn     = clrresethaltreqWrEnRaw && !rejectHartChange
+    val setresethaltreqWrEn     = setresethaltreqWrEnRaw && !rejectHartChange
+    val hartselloWrEn           = hartselloWrEnRaw && !rejectHartChange
+    val haselWrEn               = haselWrEnRaw && !rejectHartChange
+    val ackhaveresetWrEn        = ackhaveresetWrEnRaw && !rejectHartChange
+    val hartresetWrEn           = hartresetWrEnRaw && !rejectHartChange
+    val resumereqWrEn           = resumereqWrEnRaw && !rejectHartChange
+    val haltreqWrEn             = haltreqWrEnRaw && !rejectHartChange
 
     // Only an accepted dmactive write can end the current debug session.
     // On either transition, update dmactive itself but discard the other fields.
@@ -536,32 +549,32 @@ class TLDebugModuleOuter(device: Device)(implicit p: Parameters) extends LazyMod
         RegFieldDesc("dmactive", "debug module active", reset=Some(0))),
       WNotifyVal(1, DMCONTROLReg.ndmreset,    DMCONTROLWrData.ndmreset, ndmresetWrEn,
         RegFieldDesc("ndmreset", "debug module reset output", reset=Some(0))),
-      WNotifyVal(1, 0.U,                      DMCONTROLWrData.clrresethaltreq, clrresethaltreqWrEn,
+      WNotifyVal(1, 0.U,                      DMCONTROLWrData.clrresethaltreq, clrresethaltreqWrEnRaw,
         RegFieldDesc("clrresethaltreq", "clear reset halt request", reset=Some(0), access=RegFieldAccessType.W)),
-      WNotifyVal(1, 0.U,                      DMCONTROLWrData.setresethaltreq, setresethaltreqWrEn,
+      WNotifyVal(1, 0.U,                      DMCONTROLWrData.setresethaltreq, setresethaltreqWrEnRaw,
         RegFieldDesc("setresethaltreq", "set reset halt request",   reset=Some(0), access=RegFieldAccessType.W)),
       RegField(12),
       if (nComponents > 1) WNotifyVal(p(MaxHartIdBits),
-                      DMCONTROLReg.hartsello, DMCONTROLWrData.hartsello, hartselloWrEn,
+                      DMCONTROLReg.hartsello, DMCONTROLWrData.hartsello, hartselloWrEnRaw,
         RegFieldDesc("hartsello",       "hart select low", reset=Some(0)))
       else RegField(1),
       if (nComponents > 1) RegField(10-p(MaxHartIdBits))
       else RegField(9),
       if (supportHartArray)
-        WNotifyVal(1, DMCONTROLReg.hasel,     DMCONTROLWrData.hasel, haselWrEn,
+        WNotifyVal(1, DMCONTROLReg.hasel,     DMCONTROLWrData.hasel, haselWrEnRaw,
         RegFieldDesc("hasel",           "hart array select", reset=Some(0)))
       else RegField(1),
       RegField(1),
-      WNotifyVal(1, 0.U,                      DMCONTROLWrData.ackhavereset, ackhaveresetWrEn,
+      WNotifyVal(1, 0.U,                      DMCONTROLWrData.ackhavereset, ackhaveresetWrEnRaw,
         RegFieldDesc("ackhavereset",    "acknowledge reset", reset=Some(0),  access=RegFieldAccessType.W)),
       if (cfg.hasHartResets)
-        WNotifyVal(1, DMCONTROLReg.hartreset, DMCONTROLWrData.hartreset, hartresetWrEn,
+        WNotifyVal(1, DMCONTROLReg.hartreset, DMCONTROLWrData.hartreset, hartresetWrEnRaw,
         RegFieldDesc("hartreset",       "hart reset request", reset=Some(0)))
       else RegField(1),
-      WNotifyVal(1, 0.U,                      DMCONTROLWrData.resumereq, resumereqWrEn,
+      WNotifyVal(1, 0.U,                      DMCONTROLWrData.resumereq, resumereqWrEnRaw,
         RegFieldDesc("resumereq",       "resume request", reset=Some(0), access=RegFieldAccessType.W)),
       // WARZ: DMI reads return zero; writes still set/clear the internal halt requests.
-      WNotifyVal(1, 0.U,                      DMCONTROLWrData.haltreq, haltreqWrEn,
+      WNotifyVal(1, 0.U,                      DMCONTROLWrData.haltreq, haltreqWrEnRaw,
         RegFieldDesc("haltreq",         "halt request", reset=Some(0), access=RegFieldAccessType.W))
     ))
 
@@ -727,6 +740,7 @@ class TLDebugModuleOuterAsync(device: Device)(implicit p: Parameters) extends La
       val ctrl = new DebugCtrlBundle(nComponents)
       /** conrol signals for Inner, generated in Outer */
       val innerCtrl = new AsyncBundle(new DebugInternalBundle(nComponents), AsyncQueueParams.singleton(safe=cfg.crossingHasSafeReset))
+      val abstractCommandBusy = Input(Bool())
       /** debug interruption generated in Inner */
       val hgDebugInt = Input(Vec(nComponents, Bool()))
       /** hart reset request to core */
@@ -749,6 +763,8 @@ class TLDebugModuleOuterAsync(device: Device)(implicit p: Parameters) extends La
       io.ctrl <> dmOuter.module.io.ctrl
       dmOuter.module.io.ctrl.dmactiveAck := dmactiveAck   // send synced version down to dmOuter
       io.innerCtrl <> ToAsyncBundle(dmOuter.module.io.innerCtrl, AsyncQueueParams.singleton(safe=cfg.crossingHasSafeReset))
+      dmOuter.module.io.abstractCommandBusy := AsyncResetSynchronizerShiftReg(
+        in=io.abstractCommandBusy, sync=3, name=Some("abstractCommandBusySync"))
       dmOuter.module.io.hgDebugInt := io.hgDebugInt
       io.hartResetReq.foreach { x => dmOuter.module.io.hartResetReq.foreach {y => x := y}}
       io.dmAuthenticated.foreach { x => dmOuter.module.io.dmAuthenticated.foreach { y => y := x}}
@@ -812,6 +828,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
         * it's generated by Outer and comes in
         */
       val innerCtrl = Flipped(new DecoupledIO(new DebugInternalBundle(nComponents)))
+      val abstractCommandBusy = Output(Bool())
       /** debug unavail signal passed in from Outer*/
       val debugUnavail = Input(Vec(nComponents, Bool()))
       /** debug interruption from Inner to Outer
@@ -910,7 +927,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
     if (nComponents > 1) {
       when (~io.dmactive) {
         selectedHartReg := 0.U
-      }.elsewhen (io.innerCtrl.fire){
+      }.elsewhen (io.innerCtrl.fire && !abstractCommandBusy){
         selectedHartReg := io.innerCtrl.bits.hartsel
       }
     }
@@ -1862,6 +1879,9 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
       }
     }
 
+    // Register the single-bit busy indication in parallel with the state register.
+    io.abstractCommandBusy := RegNext(
+      io.dmactive && dmAuthenticated && ctrlStateNxt =/= CtrlState(Waiting), false.B)
     when (~io.dmactive || ~dmAuthenticated) {
       ctrlStateReg := CtrlState(Waiting)
     }.otherwise {
@@ -1913,6 +1933,7 @@ class TLDebugModuleInnerAsync(device: Device, getNComponents: () => Int, beatByt
         * generated in Outer
         */
       val innerCtrl = Flipped(new AsyncBundle(new DebugInternalBundle(getNComponents()), AsyncQueueParams.singleton(safe=cfg.crossingHasSafeReset)))
+      val abstractCommandBusy = Output(Bool())
       // This comes from tlClk domain.
       /** debug available status */
       val debugUnavail    = Input(Vec(getNComponents(), Bool()))
@@ -1946,6 +1967,7 @@ class TLDebugModuleInnerAsync(device: Device, getNComponents: () => Int, beatByt
       dmInner.module.io.tl_reset := io.tl_reset
       dmInner.module.io.dmactive := dmactive_synced
       dmInner.module.io.innerCtrl <> FromAsyncBundle(io.innerCtrl)
+      io.abstractCommandBusy := dmInner.module.io.abstractCommandBusy
       dmInner.module.io.debugUnavail := io.debugUnavail
       io.hgDebugInt := dmInner.module.io.hgDebugInt
       io.extTrigger.foreach { x => dmInner.module.io.extTrigger.foreach {y => x <> y}}
@@ -2047,6 +2069,7 @@ class TLDebugModule(beatBytes: Int)(implicit p: Parameters) extends LazyModule {
     dmInner.module.io.tl_clock := io.tl_clock
     dmInner.module.io.tl_reset := io.tl_reset
     dmInner.module.io.innerCtrl    <> dmOuter.module.io.innerCtrl
+    dmOuter.module.io.abstractCommandBusy := dmInner.module.io.abstractCommandBusy
     // Hold Inner inactive for three debug clock edges after reset, even if
     // JTAG reactivates the DM while the debug clock is stopped.
     val holdInactive = if (p(ExportDebug).jtag && !p(ExportDebug).apb && dmInner.cfg.crossingHasSafeReset) {
