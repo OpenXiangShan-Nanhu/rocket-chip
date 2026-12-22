@@ -5,7 +5,7 @@
 #ifndef CSR_DSCRATCH1
 #define CSR_DSCRATCH1 (CSR_DSCRATCH0 + 1)
 #endif
-  
+
 // These are implementation-specific addresses in the Debug Module, relative to entry
 #define HALTED    -0x700  // 0x100
 #define GOING     -0x6FC  // 0x104
@@ -17,64 +17,101 @@
 #define FLAG_GO     0
 #define FLAG_RESUME 1
 
+#define MPRVEN    16
+#define ROMBASE   0x800
+
         .option norvc
+        .option norelax
         .global entry
         .global exception
 
-        // Entry location on ebreak, Halt, or Breakpoint
-        // It is the same for all harts. They branch when 
-        // their GO or RESUME bit is set.
+        // Return the bit to restore in s0. With MPRV clear, leave dcsr alone.
+        .macro enter_mmio
+        csrr  s0, CSR_MSTATUS
+        srli  s0, s0, 17
+        andi  s0, s0, 1
+        beqz  s0, 1f
+        csrrci s0, CSR_DCSR, MPRVEN
+        andi  s0, s0, MPRVEN
+1:
+        la    s1, entry
+        .endm
 
 // 0x800
 entry:
-        csrw  CSR_DSCRATCH1, s1        // s1=s1, ds1=s1: Save s1 to use as base pointer
+        csrw  CSR_DSCRATCH1, s1
         j     _entry
 
 // 0x808
 exception:
-        csrrw s1, CSR_DSCRATCH1, s1    // s1=base, ds1=s1
-        sw    zero, EXCEPTION(s1)      // Let debug module know you got an exception.
-  
-_entry:
-        // This fence is required because the execution may have written something
-        // into the Abstract Data or Program Buffer registers.
-        fence
-        csrw  CSR_DSCRATCH0, s0        // Save s0 to allow signaling MHARTID
-        la    s1, entry                // s1 = base (0x800 into debug region)
+        // ABSTRACT clears dscratch0 before entering the Program Buffer.
+        // During the ISA check and DATA transfer, its low bits identify
+        // the GPR exchanged with dscratch1 (1 for s0, 2 for s1).
+        csrrw s0, CSR_DSCRATCH0, s0
+        beqz  s0, report_exception
+        addi  s0, s0, -MPRVEN
+        bltz  s0, recover_base
+        csrsi CSR_DCSR, MPRVEN
+recover_base:
+        andi  s0, s0, 1
+        bnez  s0, recover_s0
+        csrr  s1, CSR_DSCRATCH1
+        j     report_exception
+recover_s0:
+        csrr  s0, CSR_DSCRATCH1
+        csrw  CSR_DSCRATCH0, s0
+report_exception:
+        csrw  CSR_DSCRATCH1, s1
+        enter_mmio
+        sw    zero, EXCEPTION(s1)
+        j     park
 
-        // We continue to let the hart know that we are halted in order that
-        // a DM which was reset is still made aware that a hart is halted.
-        // We keep checking both whether there is something the debugger wants
-        // us to do, or whether we should resume.
-entry_loop:
+_entry:
+        csrw  CSR_DSCRATCH0, s0
+        enter_mmio
+park:
+        // Order prior DATA, Program Buffer or EXCEPTION writes before HALTED.
+        fence
+        bnez  s0, loop_mprven
+
+        // Both scratch CSRs hold user GPRs while parked. Remember the
+        // restore mask in control flow, including across repeated polls.
+        .macro wait_for_command mask
+1:
         csrr  s0, CSR_MHARTID
         sw    s0, HALTED(s1)
-        add   s0, s0, s1               // s0=base + hartid
-        lbu   s0, FLAGS(s0)            // 1 byte flag per hart. Only one hart advances here.
+        add   s0, s0, s1
+        lbu   s0, FLAGS(s0)
         andi  s0, s0, (1 << FLAG_GO) | (1 << FLAG_RESUME)
-        beqz  s0, entry_loop           // Loop until either GO or RESUME is set.
-
+        beqz  s0, 1b
         andi  s0, s0, (1 << FLAG_GO)
-        beqz  s0, _resume              // If GO is clear at this point, RESUME must be set.
-
-        csrr  s0, CSR_DSCRATCH0        // Restore s0 here
-
-//TODO: 0x48 is a hack for (icache-entry) constant
-        jalr  zero, 0x48(s1)           // Rocket-Chip has a specific hack which is that jalr in
-                                       // Debug Mode will flush the I-Cache. We need that so that the
-                                       // remainder of the variable instructions will be what Debug Module
-                                       // intends.
-icache:
-        sw    zero, GOING(s1)          // When debug module sees this write, the GO flag is reset.
-        csrrw s1, CSR_DSCRATCH1, s1    // s1=s1, ds1=base
-        j     whereto
-
-_resume:
+        beqz  s0, 2f
+        li    s0, \mask
+        j     go
+2:
         csrr  s0, CSR_MHARTID
-        sw    s0, RESUMING(s1)         // When Debug Module sees this write, the RESUME flag is reset.
-        csrr  s0, CSR_DSCRATCH0        // Restore s0
-        csrr  s1, CSR_DSCRATCH1        // Restore s1
+        sw    s0, RESUMING(s1)
+        .if \mask
+        csrsi CSR_DCSR, MPRVEN
+        .endif
+        csrr  s0, CSR_DSCRATCH0
+        csrr  s1, CSR_DSCRATCH1
         dret
+        .endm
+
+        wait_for_command 0
+loop_mprven:
+        wait_for_command MPRVEN
+
+go:
+        // Pass the mask to ABSTRACT and keep MPRVEN suppressed through DATA.
+        csrrw s0, CSR_DSCRATCH0, s0
+        // Rocket invalidates the I-cache on a Debug Mode jalr.
+        jalr  zero, %lo(icache - ROMBASE)(s1)
+icache:
+        sw    zero, GOING(s1)
+        csrrw s1, CSR_DSCRATCH1, s1
+        j     whereto
 
         // END OF ACTUAL "ROM" CONTENTS. BELOW IS JUST FOR LINKER SCRIPT.
 

@@ -56,8 +56,7 @@ object DsbRegAddrs{
   // This is unused if hasImpEbreak is false, and just points to the end of the PROGBUF.
   def IMPEBREAK(cfg: DebugModuleParams) = { DATA - 4 }
 
-  // We want abstract to be immediately before PROGBUF
-  // because we auto-generate 2 (or 5) instructions.
+  // ABSTRACT falls through to PROGBUF when postexec is set.
   def ABSTRACT(cfg:DebugModuleParams) = PROGBUF(cfg) - (cfg.nAbstractInstructions * 4)
 
   def FLAGS        = 0x400
@@ -148,7 +147,7 @@ case class DebugModuleParams (
     * more dscratch registers) to load/store memory mapped data register
     * because they may no longer be directly addressible with x0 + 12-bit imm
     */
-  def nAbstractInstructions = if (atzero) 2 else 5
+  def nAbstractInstructions = if (atzero) 2 else 10
   def debugEntry: BigInt = baseAddress + 0x800
   def debugException: BigInt = baseAddress + 0x808
   def nDscratch: Int = if (atzero) 1 else 2
@@ -1606,7 +1605,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
       }
     }
 
-    require((cfg.atzero && cfg.nAbstractInstructions == 2) || (!cfg.atzero && cfg.nAbstractInstructions == 5),
+    require((cfg.atzero && cfg.nAbstractInstructions == 2) || (!cfg.atzero && cfg.nAbstractInstructions == 10),
       "Mismatch between DebugModuleParams atzero and nAbstractInstructions")
     val abstractGeneratedMem = Reg(Vec(cfg.nAbstractInstructions, (UInt(32.W))))
 
@@ -1635,13 +1634,11 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
       inst.asUInt
     }
 
-    def abstractGeneratedCSR: UInt = {
-      val inst = Wire(new GeneratedCSR())
-      val base = Mux(accessRegisterCommandReg.regno(0), 8.U, 9.U)     // use s0 as base for odd regs, s1 as base for even regs
-      inst := (Instructions.CSRRW.value.U.asTypeOf(new GeneratedCSR()))
-      inst.imm := CSRs.dscratch1.U
-      inst.rs1 := base
-      inst.rd := base
+    def abstractCSR(op: BitPat, csr: Int, rs1: UInt, rd: UInt): UInt = {
+      val inst = WireInit(op.value.U.asTypeOf(new GeneratedCSR()))
+      inst.imm := csr.U
+      inst.rs1 := rs1
+      inst.rd := rd
       inst.asUInt
     }
 
@@ -1670,20 +1667,27 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
           nop.asUInt,
           Instructions.EBREAK.value.U)
       } else {
-        // Entry: All regs in GPRs, dscratch1=offset 0x800 in DM
-        // ABSTRACT(0): CheckISA: ADDW or NOP (exception here if size=3 and not RV64)
-        // ABSTRACT(1):           CSRRW s1,dscratch1,s1 or CSRRW s0,dscratch1,s0
-        // ABSTRACT(2): Transfer: LW, SW, LD, SD else NOP
-        // ABSTRACT(3):           CSRRW s1,dscratch1,s1 or CSRRW s0,dscratch1,s0
-        // ABSTRACT(4): Postexec: NOP else EBREAK
-        abstractGeneratedMem(0) := Mux(accessRegisterCommandReg.transfer && accessRegisterCommandReg.size =/= 2.U, isa.asUInt, nop.asUInt)
-        abstractGeneratedMem(1) := abstractGeneratedCSR
-        abstractGeneratedMem(2) := Mux(accessRegisterCommandReg.transfer,
+        // The ROM leaves MPRVEN suppressed and passes its restore mask in dscratch0.
+        // Mark the swapped GPR for the ROM exception handler before either faultable
+        // instruction. The base must differ from the register being transferred.
+        val odd = accessRegisterCommandReg.regno(0)
+        val base = Mux(odd, 8.U, 9.U)
+        val swap = abstractCSR(Instructions.CSRRW, CSRs.dscratch1, base, base)
+        abstractGeneratedMem(0) := swap
+        abstractGeneratedMem(1) := abstractCSR(Instructions.CSRRSI, CSRs.dscratch0, Mux(odd, 1.U, 2.U), 0.U)
+        abstractGeneratedMem(2) := Mux(accessRegisterCommandReg.transfer && accessRegisterCommandReg.size =/= 2.U, isa.asUInt, nop.asUInt)
+        abstractGeneratedMem(3) := Mux(accessRegisterCommandReg.transfer,
           Mux(accessRegisterCommandReg.write, abstractGeneratedI(cfg), abstractGeneratedS(cfg)),
           nop.asUInt
         )
-        abstractGeneratedMem(3) := abstractGeneratedCSR
-        abstractGeneratedMem(4) := Mux(accessRegisterCommandReg.postexec,
+        abstractGeneratedMem(4) := swap
+        // Drop the base tag and preserve the post-transfer s0, even for writes to x8.
+        // Clear dscratch0 so an exception in the Program Buffer keeps its own dcsr.
+        abstractGeneratedMem(5) := abstractCSR(Instructions.CSRRCI, CSRs.dscratch0, 3.U, 0.U)
+        abstractGeneratedMem(6) := abstractCSR(Instructions.CSRRW, CSRs.dscratch0, 8.U, 8.U)
+        abstractGeneratedMem(7) := abstractCSR(Instructions.CSRRS, CSRs.dcsr, 8.U, 0.U)
+        abstractGeneratedMem(8) := abstractCSR(Instructions.CSRRW, CSRs.dscratch0, 0.U, 8.U)
+        abstractGeneratedMem(9) := Mux(accessRegisterCommandReg.postexec,
           nop.asUInt,
           Instructions.EBREAK.value.U)
       }
