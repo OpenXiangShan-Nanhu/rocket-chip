@@ -987,7 +987,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
           (hartIsInResetSync |               // set debugInt during reset
           (hrDebugIntReg & ~(haltedBitRegs.asBools)))  // maintain until core halts
       }
-      hrDebugInt := hrDebugIntReg
+      hrDebugInt := hrDebugIntReg & ~io.debugUnavail
     }
 
     //--------------------------------------------------------------
