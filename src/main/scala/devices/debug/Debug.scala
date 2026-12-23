@@ -1184,7 +1184,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
 
     for (ii <- 0 until numHaltedStatus) {
       when (dmAuthenticated) {
-        haltedStatus(ii) := haltedBitRegs >> (ii*32)
+        haltedStatus(ii) := (haltedBitRegs & ~io.debugUnavail.asUInt) >> (ii*32)
       }.otherwise {
         haltedStatus(ii) := 0.U
       }
