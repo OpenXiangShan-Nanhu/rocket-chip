@@ -1324,9 +1324,6 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
         haltedBitRegs := 0.U
         resumeReqRegs := 0.U
       }.otherwise {
-        //remove those harts in reset
-        resumeReqRegs := resumeReqRegs & ~(hartIsInResetSync.asUInt)
-
         val hartHaltedIdIndex   = UIntToOH(hartSelFuncs.hartIdToHartSel(hartHaltedId))
         val hartResumingIdIndex = UIntToOH(hartSelFuncs.hartIdToHartSel(hartResumingId))
         val hartselIndex        = UIntToOH(io.innerCtrl.bits.hartsel)
@@ -1341,16 +1338,10 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
           haltedBitRegs := haltedBitRegs & ~(hartIsInResetSync.asUInt)
         }
 
-        when (hartResumingWrEn) {
-          // remove those harts in resume and those in reset
-          resumeReqRegs := (resumeReqRegs & ~(hartResumingIdIndex)) & ~(hartIsInResetSync.asUInt)
-        }
-        val resumeReqMask = hamaskWrSel.asUInt & haltedBitRegs
-        when (resumereq && resumeReqMask.orR) {
-          // 仅向选中且已暂停的核发送恢复请求，并排除复位中的核。
-          resumeReqRegs := (resumeReqRegs | resumeReqMask) & ~(hartIsInResetSync.asUInt)
-        }
-
+        // 同拍合并各核的恢复请求，RESUMING 和复位只清除对应核，且清除优先。
+        val resumeReqSet = Mux(resumereq, hamaskWrSel.asUInt & haltedBitRegs, 0.U)
+        val resumeReqClr = Mux(hartResumingWrEn, hartResumingIdIndex(nComponents - 1, 0), 0.U)
+        resumeReqRegs := (resumeReqRegs | resumeReqSet) & ~(resumeReqClr | hartIsInResetSync.asUInt)
       }
 
       when (resumereq) {
