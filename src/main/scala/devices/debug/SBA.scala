@@ -53,7 +53,8 @@ object SystemBusAccessModule
     val hasError = sbErrorReg.orR
     val canStart = enabled && !sbBusy && !hasError && !SBCSFieldsReg.sbbusyerror
     val addressWriteAllowed = enabled && !sbBusy
-    val dataWriteAllowed = canStart
+    val data0WriteAllowed = canStart
+    val dataHiWriteAllowed = addressWriteAllowed
     // busy 中写 SBCS 的行为由规范留给实现；本实现忽略配置及 W1C 写，固定在途操作数。
     val sbcsWriteAllowed = enabled && !sbBusy
     // DM 失活或认证撤销后，旧事务仍占用桥直到排空。重新激活不能恢复其写回资格。
@@ -175,6 +176,10 @@ object SystemBusAccessModule
 
     val sbdatafields: Seq[Seq[RegField]] = SBDATAFieldsReg.zipWithIndex.map { case(d,i) =>
       if(hasData(i)) {
+        // sbdata0 may start an access, so sticky errors still block it.
+        // Higher data words only prepare the saved sbdata value and remain
+        // writable whenever the system bus manager is idle.
+        val dataWriteAllowed = if (i == 0) data0WriteAllowed else dataHiWriteAllowed
         // For data registers, load enable per-byte
         for (j <- 0 to 3) {
           when (~dmactive || ~dmAuthenticated) {
@@ -196,7 +201,7 @@ object SystemBusAccessModule
     }
 
     // DATA0 触发时仅旁路本次低字，其余字继续使用此前已保存的数据。
-    val data0WriteAccepted = SBDATAWrEn(0) && dataWriteAllowed
+    val data0WriteAccepted = SBDATAWrEn(0) && data0WriteAllowed
     sb2tl.module.io.dataIn := Mux(data0WriteAccepted,
       Cat(Cat(SBDATAFieldsReg.drop(1).map(d => Cat(d.reverse)).reverse), SBDATAWrData(0)),
       Cat(SBDATAFieldsReg.flatten.reverse))
