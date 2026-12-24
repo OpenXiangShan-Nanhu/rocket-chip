@@ -767,7 +767,11 @@ class AUTHDATAFields extends Bundle {
 
 class DMCS2Fields extends Bundle {
 
-  val reserved0 = UInt(21.W)
+  val reserved0 = UInt(20.W)
+
+  /* Bit 11 selects halt (0) or resume (1) groups. Reads return 0
+     when resume groups are not implemented. */
+  val grouptype = Bool()
 
   /* This field contains the currently selected external trigger.
 

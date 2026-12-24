@@ -1051,6 +1051,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
     val hgwriteWrEn    = WireInit(false.B)
     val haltgroupWrEn  = WireInit(false.B)
     val exttriggerWrEn = WireInit(false.B)
+    val grouptypeWrEn  = WireInit(false.B)
     val hgDebugInt     = WireInit(VecInit(Seq.fill(nComponents) {false.B} ))
 
     if (nHaltGroups > 0) withReset (reset.asAsyncReset) {     // async reset ensures triggers don't falsely fire during startup
@@ -1059,13 +1060,17 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
       val hgParticipateHart = RegInit(VecInit(Seq.fill(nComponents)(0.U(hgBits.W))))
       val hgParticipateTrig = if (nExtTriggers > 0) RegInit(VecInit(Seq.fill(nExtTriggers)(0.U(hgBits.W)))) else Nil
 
-      // assign group index to current seledcted harts
+      // Resume groups are unsupported. A write selecting resume groups must not
+      // update halt-group membership, while the selector itself reads back as 0.
+      val haltGroupWrite = haltgroupWrEn && DMCS2WrData.hgwrite &&
+        !DMCS2WrData.grouptype && (DMCS2WrData.haltgroup <= nHaltGroups.U)
+
+      // Assign the group index to the selected harts.
       for (component <- 0 until nComponents) {
         when (~io.dmactive || ~dmAuthenticated) {
           hgParticipateHart(component) := 0.U
         }.otherwise {
-          when (haltgroupWrEn & DMCS2WrData.hgwrite & ~DMCS2WrData.hgselect &
-              hamaskFull(component) & (DMCS2WrData.haltgroup <= nHaltGroups.U)) {
+          when (haltGroupWrite && !DMCS2WrData.hgselect && hamaskFull(component)) {
             hgParticipateHart(component) := DMCS2WrData.haltgroup
           }
         }
@@ -1088,8 +1093,7 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
           when (~io.dmactive || ~dmAuthenticated) {
             hgParticipateTrig(trigger) := 0.U
           }.otherwise {
-            when (haltgroupWrEn & DMCS2WrData.hgwrite & DMCS2WrData.hgselect &
-                (DMCS2WrData.exttrigger === trigger.U) & (DMCS2WrData.haltgroup <= nHaltGroups.U)) {
+            when (haltGroupWrite && DMCS2WrData.hgselect && (DMCS2WrData.exttrigger === trigger.U)) {
               hgParticipateTrig(trigger) := DMCS2WrData.haltgroup
             }
           }
@@ -1409,7 +1413,9 @@ class TLDebugModuleInner(device: Device, getNComponents: () => Int, beatBytes: I
       if (nExtTriggers > 1)
         WNotifyVal(4, DMCS2RdData.exttrigger, DMCS2WrData.exttrigger, exttriggerWrEn,
         RegFieldDesc("exttrigger", "external trigger select", reset=Some(0), volatile=true))
-      else RegField(4)
+      else RegField(4),
+      WNotifyVal(1, DMCS2RdData.grouptype, DMCS2WrData.grouptype, grouptypeWrEn,
+        RegFieldDesc("grouptype", "halt or resume group selector, resume groups unsupported", reset=Some(0)))
     ))
 
     val abstractcsRegFields = RegFieldGroup("dmi_abstractcs", Some("abstract command control/status"), Seq(
